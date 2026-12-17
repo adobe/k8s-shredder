@@ -1022,6 +1022,10 @@ func (f *fakeNamespaceableResourceInterface) Delete(ctx context.Context, name st
 	return nil
 }
 
+func (f *fakeNamespaceableResourceInterface) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
+}
+
 func (f *fakeNamespaceableResourceInterface) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
 	return nil
 }
@@ -1094,6 +1098,10 @@ func (f *fakeNamespaceableResourceInterfaceWithDriftedClaims) Delete(ctx context
 	return nil
 }
 
+func (f *fakeNamespaceableResourceInterfaceWithDriftedClaims) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
+}
+
 func (f *fakeNamespaceableResourceInterfaceWithDriftedClaims) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
 	return nil
 }
@@ -1160,6 +1168,10 @@ func (f *fakeNamespaceableResourceInterfaceWithStuckTerminatingClaims) UpdateSta
 
 func (f *fakeNamespaceableResourceInterfaceWithStuckTerminatingClaims) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
 	return nil
+}
+
+func (f *fakeNamespaceableResourceInterfaceWithStuckTerminatingClaims) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
 }
 
 func (f *fakeNamespaceableResourceInterfaceWithStuckTerminatingClaims) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
@@ -1240,6 +1252,10 @@ func (f *fakeNamespaceableResourceInterfaceWithError) Delete(ctx context.Context
 	return errors.New("delete error")
 }
 
+func (f *fakeNamespaceableResourceInterfaceWithError) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
+}
+
 func (f *fakeNamespaceableResourceInterfaceWithError) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
 	return errors.New("delete collection error")
 }
@@ -1281,6 +1297,10 @@ func (f *fakeResourceInterface) UpdateStatus(ctx context.Context, obj *unstructu
 
 func (f *fakeResourceInterface) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
 	return nil
+}
+
+func (f *fakeResourceInterface) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
 }
 
 func (f *fakeResourceInterface) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
@@ -1330,6 +1350,10 @@ func (f *fakeResourceInterfaceWithDriftedClaims) UpdateStatus(ctx context.Contex
 
 func (f *fakeResourceInterfaceWithDriftedClaims) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
 	return nil
+}
+
+func (f *fakeResourceInterfaceWithDriftedClaims) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
 }
 
 func (f *fakeResourceInterfaceWithDriftedClaims) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
@@ -1401,6 +1425,10 @@ func (f *fakeResourceInterfaceWithStuckTerminatingClaims) Delete(ctx context.Con
 	return nil
 }
 
+func (f *fakeResourceInterfaceWithStuckTerminatingClaims) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
+}
+
 func (f *fakeResourceInterfaceWithStuckTerminatingClaims) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
 	return nil
 }
@@ -1462,6 +1490,10 @@ func (f *fakeResourceInterfaceWithError) UpdateStatus(ctx context.Context, obj *
 
 func (f *fakeResourceInterfaceWithError) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
 	return errors.New("delete error")
+}
+
+func (f *fakeResourceInterfaceWithError) DeleteWithResult(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) (metav1.APIResult, error) {
+	return nil, f.Delete(ctx, name, options, subresources...)
 }
 
 func (f *fakeResourceInterfaceWithError) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {

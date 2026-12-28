@@ -151,6 +151,43 @@ The e2e tests verify various aspects of k8s-shredder functionality including nod
 - ❌ Running in Karpenter or node-labels test environments (different node structures)
 - ❌ Cannot access k8s-shredder-config configmap
 
+### TestParkedNodeNoLongerCordonedOrTaintedIsUnparked
+**Conditional Run**: Standard environment only
+
+**Purpose**: Verifies the parked node integrity check: a parked node that is uncordoned, or whose parking taint was removed, is unparked by the eviction loop.
+
+**Steps** (run as two subtests, `uncordoned` and `taint removed`):
+1. Scale k8s-shredder replicas to zero
+2. Park the worker2 node
+3. Break the parking state (`kubectl uncordon`, or remove the parking taint)
+4. Scale k8s-shredder replicas to 1
+5. Wait for worker2 to be labeled `unparked`, schedulable and without the parking taint
+6. If Prometheus is reachable, check `shredder_nodes_unparked_total{reason=...}` is at least 1
+
+**Skip Conditions**:
+- ❌ Running in Karpenter or node-labels test environments
+
+---
+
+### TestPodLabelDenialKeepsNodeParked
+**Conditional Run**: Standard environment only
+
+**Purpose**: Verifies that a pod which can't be labeled (permanent admission denial) does not stop the node from being parked.
+
+**Steps**:
+1. Scale k8s-shredder replicas to zero
+2. Install a `ValidatingAdmissionPolicy` that denies the parking label on pods labeled `e2e-deny-parking-label=true`
+3. Create two pods on worker2: one matching the policy, one not
+4. Park worker2
+5. Verify the node is parked and cordoned, the allowed pod is labeled `parked`, and the denied pod is unlabeled
+6. Clean up the policy and pods and scale k8s-shredder back to 1
+
+**Skip Conditions**:
+- ❌ Running in Karpenter or node-labels test environments
+- ❌ Cluster doesn't support `ValidatingAdmissionPolicy`
+
+The retry behavior and the `shredder_pod_label_*` metrics are covered by unit tests (`pkg/utils/pod_label_test.go`), since parking in this test runs inside the `park-node` helper rather than the deployed shredder.
+
 ## Running the Tests
 
 ### Prerequisites

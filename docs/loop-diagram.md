@@ -1,7 +1,7 @@
 # Loop diagram
 
 1. Get all nodes with `labels=shredder.ethos.adobe.net/upgrade-status=parked` and `taints!=ToBeDeletedByClusterAutoscaler`.
-2. Loop through all parked nodes.
+2. Loop through all parked nodes. For each node, check it is still cordoned and still has the parking taint (`ParkedNodeTaint`); if not, unpark it and skip it.
 3. Check if the node has reached `shredder.ethos.adobe.net/parked-node-expires-on` time.
 4. Force delete all pods from the node.
 5. Get all pods from the parked node.

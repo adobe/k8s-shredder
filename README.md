@@ -258,8 +258,36 @@ EvictionSafetyCheck: true  # Enable safety checks (default)
 EvictionSafetyCheck: false # Disable safety checks (force eviction always proceeds)
 ```
 
+**Pods that could not be labeled:** a pod whose labeling failed (see [Pod labeling failures and retries](#pod-labeling-failures-and-retries)) does not stop the node from being parked, but if it is still on the node when the TTL expires this check will unpark the node instead of force evicting.
+
 **Logging:**
 When safety checks fail, k8s-shredder logs detailed information about which pods are missing required labels, helping operators understand why the node was unparked instead of force evicted.
+
+#### Pod labeling failures and retries
+
+When a node is parked, k8s-shredder labels every eligible pod on it with the parking labels. Labeling a pod can fail, and failures are handled by type:
+
+| Failure | Examples | Behavior |
+|---|---|---|
+| Transient | update conflict (409), timeout, throttling (429), 500/503, network errors | Retried up to **5 attempts** in total with exponential backoff (200ms base, doubling, plus jitter). Stops early if the process is shutting down |
+| Permanent | admission webhook / ValidatingAdmissionPolicy denial, RBAC `Forbidden`, `Invalid`/immutable pod, bad request | **Not retried** |
+| Pod gone | `NotFound` | Ignored (the pod no longer needs parking) |
+
+Labels are applied with a merge patch containing only the parking labels, so concurrent changes to the pod by other controllers don't cause update conflicts.
+
+**A pod that can't be labeled never prevents parking.** The node stays parked (labeled, cordoned and tainted) and all other pods are still labeled; the failure is logged as a warning and counted in `shredder_pod_label_retries_total` / `shredder_pod_label_failures_total{reason}` (see [metrics](docs/metrics.md)). The pod itself is simply not marked as parked, so its owners don't get the parked-pod signal.
+
+Note the interaction with [EvictionSafetyCheck](#evictionsafetycheck): when the node's TTL expires and the check is enabled, a node that still has an unlabeled pod is unparked instead of force evicted. If an admission policy keeps denying the labels, either allow the parking labels in that policy or set `EvictionSafetyCheck: false`.
+
+#### Parked node integrity check
+
+At the start of every eviction loop, before any pod is touched, k8s-shredder verifies that each parked node is **still cordoned** and **still carries the configured `ParkedNodeTaint`** (the taint check is skipped if `ParkedNodeTaint` is empty or can't be parsed). If either is no longer true, the node is **unparked** (parking labels removed, node labeled `unparked`, parking taint removed, node uncordoned, pods unparked) instead of being processed.
+
+This prevents a node that became schedulable again (for example after a manual `kubectl uncordon`, or an automation removing the taint) from receiving new pods that would then be evicted again on every loop. If unparking fails, the error is logged and the node is retried on the next loop.
+
+Unparks are reported by `shredder_nodes_unparked_total{reason="not_cordoned|taint_missing"}` and failures by `shredder_nodes_unpark_failed_total`.
+
+Note that if a detection method (Karpenter or node labels) still matches an unparked node, it can park it again on a later loop.
 
 #### Parking Reason Tracking
 

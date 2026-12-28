@@ -1,5 +1,5 @@
 /*
-Copyright 2025 Adobe. All rights reserved.
+Copyright 2026 Adobe. All rights reserved.
 This file is licensed to you under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License. You may obtain a copy
 of the License at http://www.apache.org/licenses/LICENSE-2.0
@@ -208,6 +208,40 @@ var (
 			Name:       "shredder_processing_duration_seconds",
 			Help:       "Duration of node processing in seconds (shared across all detection methods)",
 			Objectives: map[float64]float64{0.5: 0.05, 0.9: 0.01, 0.99: 0.001},
+		},
+	)
+
+	// ShredderPodLabelRetriesTotal = Total number of retries performed while labeling pods for parking
+	ShredderPodLabelRetriesTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "shredder_pod_label_retries_total",
+			Help: "Total number of retries performed after transient failures while labeling pods for parking",
+		},
+	)
+
+	// ShredderPodLabelFailuresTotal = Total number of pods that could not be labeled for parking
+	ShredderPodLabelFailuresTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "shredder_pod_label_failures_total",
+			Help: "Total number of pods that could not be labeled for parking, by reason (permanent, retries_exhausted, not_found)",
+		},
+		[]string{"reason"},
+	)
+
+	// ShredderNodesUnparkedTotal = Total number of parked nodes unparked by the eviction loop integrity check
+	ShredderNodesUnparkedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "shredder_nodes_unparked_total",
+			Help: "Total number of parked nodes unparked because they were no longer cordoned or no longer carried the parking taint, by reason (not_cordoned, taint_missing)",
+		},
+		[]string{"reason"},
+	)
+
+	// ShredderNodesUnparkFailedTotal = Total number of failed attempts to unpark a node
+	ShredderNodesUnparkFailedTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "shredder_nodes_unpark_failed_total",
+			Help: "Total number of failed attempts to unpark a node whose parking state was no longer intact",
 		},
 	)
 )

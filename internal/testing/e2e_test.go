@@ -1,5 +1,5 @@
 /*
-Copyright 2025 Adobe. All rights reserved.
+Copyright 2026 Adobe. All rights reserved.
 This file is licensed to you under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License. You may obtain a copy
 of the License at http://www.apache.org/licenses/LICENSE-2.0
@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,6 @@ import (
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/exp/slices"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -965,5 +965,221 @@ func TestEvictionSafetyCheckPasses(t *testing.T) {
 				t.Logf("Still %d user pods on worker2, waiting...", userPodCount)
 			}
 		}
+	}
+}
+
+// kubectlRun runs kubectl against the test cluster, optionally feeding stdin, and returns combined output
+func kubectlRun(t *testing.T, stdin string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("kubectl", args...)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("KUBECONFIG=%s", os.Getenv("KUBECONFIG")))
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func skipUnlessStandardEnv(t *testing.T) string {
+	t.Helper()
+	kubeconfig := os.Getenv("KUBECONFIG")
+	if strings.Contains(kubeconfig, "karpenter") || strings.Contains(kubeconfig, "node-labels") {
+		t.Skip("Skipping test: not running in standard test environment")
+	}
+	return kubeconfig
+}
+
+func scaleShredder(t *testing.T, replicas int) {
+	t.Helper()
+	if out, err := kubectlRun(t, "", "scale", "deployment", "k8s-shredder", fmt.Sprintf("--replicas=%d", replicas), "-n", "kube-system"); err != nil {
+		t.Fatalf("Failed to scale k8s-shredder to %d: %v: %s", replicas, err, out)
+	}
+}
+
+func parkNodeForTest(t *testing.T, kubeconfig, node string) {
+	t.Helper()
+	projectRoot, err := getProjectRoot()
+	if err != nil {
+		t.Fatalf("Failed to get project root: %v", err)
+	}
+	if out, err := exec.Command(filepath.Join(projectRoot, "park-node"), "-node", node, "-park-kubeconfig", kubeconfig).CombinedOutput(); err != nil {
+		t.Fatalf("Failed to park node %s: %v: %s", node, err, string(out))
+	}
+	time.Sleep(5 * time.Second)
+}
+
+func nodeUpgradeStatus(t *testing.T, node string) string {
+	t.Helper()
+	out, err := kubectlRun(t, "", "get", "node", node, "-o", `jsonpath={.metadata.labels.shredder\.ethos\.adobe\.net/upgrade-status}`)
+	if err != nil {
+		t.Logf("Failed to get node %s status: %v: %s", node, err, out)
+		return ""
+	}
+	return out
+}
+
+// TestParkedNodeNoLongerCordonedOrTaintedIsUnparked verifies that the eviction loop unparks a parked node
+// that was uncordoned, or whose parking taint was removed, so pods that are rescheduled onto it are not
+// evicted again on every loop.
+func TestParkedNodeNoLongerCordonedOrTaintedIsUnparked(t *testing.T) {
+	kubeconfig := skipUnlessStandardEnv(t)
+	worker2Node := "k8s-shredder-test-cluster-worker2"
+
+	tests := []struct {
+		name    string
+		breakFn []string // kubectl args that break the parking state
+		reason  string
+	}{
+		{"uncordoned", []string{"uncordon", worker2Node}, "not_cordoned"},
+		{"taint removed", []string{"taint", "node", worker2Node, "shredder.ethos.adobe.net/upgrade-status=parked:NoSchedule-"}, "taint_missing"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Cleanup(func() { scaleShredder(t, 1) })
+
+			t.Log("Scaling k8s-shredder to zero")
+			scaleShredder(t, 0)
+			time.Sleep(10 * time.Second)
+
+			t.Logf("Parking %s", worker2Node)
+			parkNodeForTest(t, kubeconfig, worker2Node)
+			if got := nodeUpgradeStatus(t, worker2Node); got != "parked" {
+				t.Fatalf("Expected node to be parked, got %q", got)
+			}
+
+			t.Logf("Breaking the parking state of %s: kubectl %s", worker2Node, strings.Join(tt.breakFn, " "))
+			if out, err := kubectlRun(t, "", tt.breakFn...); err != nil {
+				t.Fatalf("Failed to break parking state: %v: %s", err, out)
+			}
+
+			t.Log("Scaling k8s-shredder to 1")
+			scaleShredder(t, 1)
+
+			timeout := time.After(2 * time.Minute)
+			tick := time.Tick(5 * time.Second)
+			for {
+				select {
+				case <-timeout:
+					t.Fatalf("Timed out waiting for %s to be unparked (status %q)", worker2Node, nodeUpgradeStatus(t, worker2Node))
+				case <-tick:
+					status := nodeUpgradeStatus(t, worker2Node)
+					t.Logf("Current node status: %q", status)
+					if status != "unparked" {
+						continue
+					}
+
+					if out, err := kubectlRun(t, "", "get", "node", worker2Node, "-o", "jsonpath={.spec.unschedulable}"); err != nil || out == "true" {
+						t.Fatalf("Expected node to be uncordoned after unparking, got %q (err: %v)", out, err)
+					}
+					if out, _ := kubectlRun(t, "", "get", "node", worker2Node, "-o", "jsonpath={.spec.taints}"); strings.Contains(out, "shredder.ethos.adobe.net/upgrade-status") {
+						t.Fatalf("Expected parking taint to be removed, got taints %s", out)
+					}
+
+					// The metric is only checked when Prometheus is reachable (it is skipped otherwise by grabMetrics)
+					metricQuery := fmt.Sprintf(`shredder_nodes_unparked_total{reason="%s"}`, tt.reason)
+					if res := grabMetrics([]string{metricQuery}, t); len(res) > 0 && res[metricQuery] < 1 {
+						t.Fatalf("Expected %s to be >= 1, got %v", metricQuery, res[metricQuery])
+					}
+					return
+				}
+			}
+		})
+	}
+}
+
+// TestPodLabelDenialKeepsNodeParked verifies that when the API server refuses to label a pod (here: a
+// ValidatingAdmissionPolicy denies the parking label), the node is still parked and the other pods are
+// still labeled.
+func TestPodLabelDenialKeepsNodeParked(t *testing.T) {
+	kubeconfig := skipUnlessStandardEnv(t)
+	worker2Node := "k8s-shredder-test-cluster-worker2"
+	ns := "ns-k8s-shredder-test"
+
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: e2e-deny-parking-label
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    objectSelector:
+      matchLabels:
+        e2e-deny-parking-label: "true"
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["pods"]
+  validations:
+  - expression: "!(has(object.metadata.labels) && 'shredder.ethos.adobe.net/upgrade-status' in object.metadata.labels)"
+    message: "denied by e2e policy: parking label not allowed"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: e2e-deny-parking-label
+spec:
+  policyName: e2e-deny-parking-label
+  validationActions: [Deny]
+`
+	podManifest := func(name string, labels string) string {
+		return fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+  namespace: %s
+  labels:
+    shredder.ethos.adobe.net/allow-eviction: "false"
+%s
+spec:
+  nodeName: %s
+  containers:
+  - name: nginx
+    image: nginx:alpine
+`, name, ns, labels, worker2Node)
+	}
+
+	t.Cleanup(func() {
+		_, _ = kubectlRun(t, "", "delete", "pod", "e2e-label-denied", "e2e-label-allowed", "-n", ns, "--ignore-not-found", "--wait=false")
+		_, _ = kubectlRun(t, "", "delete", "validatingadmissionpolicybinding,validatingadmissionpolicy", "e2e-deny-parking-label", "--ignore-not-found")
+		scaleShredder(t, 1)
+	})
+
+	scaleShredder(t, 0)
+	time.Sleep(10 * time.Second)
+
+	if out, err := kubectlRun(t, policy, "apply", "-f", "-"); err != nil {
+		t.Skipf("Skipping: cluster does not support ValidatingAdmissionPolicy: %v: %s", err, out)
+	}
+	for name, labels := range map[string]string{
+		"e2e-label-denied":  `    e2e-deny-parking-label: "true"`,
+		"e2e-label-allowed": `    e2e-allowed: "true"`,
+	} {
+		if out, err := kubectlRun(t, podManifest(name, labels), "apply", "-f", "-"); err != nil {
+			t.Fatalf("Failed to create pod %s: %v: %s", name, err, out)
+		}
+	}
+	// give the admission policy time to become active
+	time.Sleep(10 * time.Second)
+
+	parkNodeForTest(t, kubeconfig, worker2Node)
+
+	if got := nodeUpgradeStatus(t, worker2Node); got != "parked" {
+		t.Fatalf("Expected node to stay parked although a pod could not be labeled, got %q", got)
+	}
+	if out, _ := kubectlRun(t, "", "get", "node", worker2Node, "-o", "jsonpath={.spec.unschedulable}"); out != "true" {
+		t.Fatalf("Expected node to be cordoned, got %q", out)
+	}
+
+	podLabel := func(pod string) string {
+		out, _ := kubectlRun(t, "", "get", "pod", pod, "-n", ns, "-o", `jsonpath={.metadata.labels.shredder\.ethos\.adobe\.net/upgrade-status}`)
+		return out
+	}
+	if got := podLabel("e2e-label-allowed"); got != "parked" {
+		t.Fatalf("Expected allowed pod to be labeled parked, got %q", got)
+	}
+	if got := podLabel("e2e-label-denied"); got != "" {
+		t.Fatalf("Expected denied pod to remain unlabeled, got %q", got)
 	}
 }

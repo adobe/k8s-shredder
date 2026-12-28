@@ -1,5 +1,5 @@
 /*
-Copyright 2025 Adobe. All rights reserved.
+Copyright 2026 Adobe. All rights reserved.
 This file is licensed to you under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License. You may obtain a copy
 of the License at http://www.apache.org/licenses/LICENSE-2.0
@@ -14,11 +14,11 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/exp/slices"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -190,6 +190,12 @@ func (h *Handler) Run() error {
 			continue
 		}
 
+		// A parked node must stay cordoned and tainted. If that is no longer true (e.g. someone uncordoned
+		// it), pods can be scheduled back on it and would be evicted on every loop, so unpark it instead.
+		if h.unparkIfParkingBroken(node) {
+			continue
+		}
+
 		// start a new goroutine for every parked node
 		wg.Add(1)
 		go func(node v1.Node, wg *sync.WaitGroup) {
@@ -206,6 +212,29 @@ func (h *Handler) Run() error {
 	metrics.ShredderLoopsTotal.Inc()
 	loopTimer.ObserveDuration()
 	return nil
+}
+
+// unparkIfParkingBroken unparks the node when it is no longer cordoned or no longer has the configured parking
+// taint. It returns true if the node must not be processed any further in this loop (unparked, or the unpark
+// attempt failed and will be retried on the next loop).
+func (h *Handler) unparkIfParkingBroken(node v1.Node) bool {
+	reason := utils.CheckParkedNodeIntegrity(node, h.appContext.Config, h.logger.WithField("node", node.Name))
+	if reason == "" {
+		return false
+	}
+
+	h.logger.WithFields(log.Fields{"node": node.Name, "reason": reason}).Warnf("Parked node %s is no longer cordoned and tainted, unparking it", node.Name)
+
+	err := utils.UnparkNode(h.appContext.Context, h.appContext.K8sClient, node.Name, h.appContext.Config, h.appContext.IsDryRun(), h.logger)
+	if err != nil {
+		h.logger.WithError(err).Errorf("Failed to unpark node %s", node.Name)
+		metrics.ShredderNodesUnparkFailedTotal.Inc()
+		metrics.ShredderErrorsTotal.Inc()
+		return true
+	}
+
+	metrics.ShredderNodesUnparkedTotal.WithLabelValues(reason).Inc()
+	return true
 }
 
 // processNode performs the eviction logic for a single node

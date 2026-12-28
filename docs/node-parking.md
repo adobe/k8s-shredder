@@ -30,6 +30,14 @@ so that k8s-shredder will skip it.  It will be encumbent on application owners t
 
 More information about k8s-shredder and how it functions can be found [here](../README.md).
 
+## What if my pod can't be labeled?
+
+k8s-shredder labels pods with the parking labels using the Kubernetes API. Transient errors are retried (up to 5 attempts). If the API server refuses the change (for example an admission webhook or policy denies the parking labels), the pod is **not** labeled but the node **is still parked**: the pod will not carry `shredder.ethos.adobe.net/upgrade-status=parked`, yet it will still be evicted like any other pod on that node. Make sure your admission policies allow the `shredder.ethos.adobe.net/*` labels on pods. Platform operators can watch `shredder_pod_label_failures_total`.
+
+## What if a parked node is uncordoned?
+
+A parked node must remain cordoned and tainted. If somebody uncordons it or removes the parking taint, k8s-shredder unparks it on the next eviction loop so pods that land there aren't evicted over and over.
+
 ## How can I tell if my pods are parked?
 
 As mentioned above, we don't want to forcibly evict our tenant's workloads, and we would much rather give them the power to manage the eviction process in a way that makes sense for their workload, SLOs, and customers.  Given that, we have exposed metrics and labels that will allow customers to track and alert when they have workloads that are parked so that they may take action.

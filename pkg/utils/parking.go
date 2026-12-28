@@ -1,5 +1,5 @@
 /*
-Copyright 2025 Adobe. All rights reserved.
+Copyright 2026 Adobe. All rights reserved.
 This file is licensed to you under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License. You may obtain a copy
 of the License at http://www.apache.org/licenses/LICENSE-2.0
@@ -13,19 +13,30 @@ package utils
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/adobe/k8s-shredder/pkg/config"
+	"github.com/adobe/k8s-shredder/pkg/metrics"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+)
+
+// Reasons returned by CheckParkedNodeIntegrity
+const (
+	IntegrityNotCordoned  = "not_cordoned"
+	IntegrityTaintMissing = "taint_missing"
 )
 
 // NodeInfo represents a node that needs to be parked
@@ -300,7 +311,51 @@ func labelNode(ctx context.Context, k8sClient kubernetes.Interface, nodeName str
 	return nil
 }
 
-// labelPod applies the specified labels to a pod
+const (
+	// podLabelMaxAttempts is the total number of attempts (1 initial + retries) made to label a pod
+	podLabelMaxAttempts = 5
+
+	// Reasons reported by the shredder_pod_label_failures_total metric
+	podLabelFailurePermanent        = "permanent"
+	podLabelFailureRetriesExhausted = "retries_exhausted"
+	podLabelFailureNotFound         = "not_found"
+)
+
+// podLabelRetryBaseDelay is the base delay of the exponential backoff between pod labeling attempts.
+// It is a variable so tests can shorten it.
+var podLabelRetryBaseDelay = 200 * time.Millisecond
+
+// isTransientLabelError reports whether a failed pod labeling request is worth retrying. Errors returned
+// by the API server that indicate a permanent condition (admission webhook denial, RBAC denial, immutable
+// or invalid fields) are not retried. Errors that are not API status errors (e.g. connection resets) are
+// considered transient.
+func isTransientLabelError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if apierrors.IsConflict(err) || apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) {
+		return true
+	}
+	var status apierrors.APIStatus
+	return !errors.As(err, &status)
+}
+
+// sleepWithContext sleeps for d or until ctx is done, returning ctx.Err() in the latter case
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// labelPod applies the specified labels to a pod. Transient failures are retried up to podLabelMaxAttempts
+// times with exponential backoff. Permanent failures (e.g. admission denial, immutable pod) are returned
+// immediately without retrying. A pod that no longer exists is not an error.
 func labelPod(ctx context.Context, k8sClient kubernetes.Interface, pod v1.Pod, labels ParkingLabels, dryRun bool, logger *log.Entry) error {
 	logger = logger.WithFields(log.Fields{
 		"pod":                pod.Name,
@@ -319,35 +374,10 @@ func labelPod(ctx context.Context, k8sClient kubernetes.Interface, pod v1.Pod, l
 
 	logger.Debug("Starting pod labeling operation")
 
-	// Get the pod first to check current labels
-	currentPod, err := k8sClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
-	if err != nil {
-		logger.WithError(err).Error("Failed to get pod")
-		return errors.Wrapf(err, "failed to get pod %s/%s", pod.Namespace, pod.Name)
-	}
-
-	// Check if the pod already has the labels
-	if currentPod.Labels == nil {
-		currentPod.Labels = make(map[string]string)
-	}
-
-	existingUpgradeStatus := currentPod.Labels[labels.UpgradeStatusLabel]
-	existingExpiresOn := currentPod.Labels[labels.ExpiresOnLabel]
-
 	// Check if the pod is already labeled as parked
-	if existingUpgradeStatus == "parked" && existingExpiresOn != "" {
+	if pod.Labels[labels.UpgradeStatusLabel] == "parked" && pod.Labels[labels.ExpiresOnLabel] != "" {
 		logger.Debug("Pod is already labeled as parked, skipping")
 		return nil
-	}
-
-	// Apply the labels
-	currentPod.Labels[labels.UpgradeStatusLabel] = labels.UpgradeStatusValue
-	currentPod.Labels[labels.ExpiresOnLabel] = labels.ExpiresOnValue
-	currentPod.Labels[labels.ParkedByLabel] = labels.ParkedByValue
-	currentPod.Labels[labels.ParkingReasonLabel] = labels.ParkingReasonValue
-	// Apply extra labels
-	for k, v := range labels.ExtraLabels {
-		currentPod.Labels[k] = v
 	}
 
 	if dryRun {
@@ -355,15 +385,83 @@ func labelPod(ctx context.Context, k8sClient kubernetes.Interface, pod v1.Pod, l
 		return nil
 	}
 
-	// Update the pod
-	_, err = k8sClient.CoreV1().Pods(pod.Namespace).Update(ctx, currentPod, metav1.UpdateOptions{})
+	// Only the parking labels are sent (merge patch), so concurrent changes made by other controllers
+	// to the pod don't cause update conflicts and no stale object is written back.
+	podLabels := map[string]string{
+		labels.UpgradeStatusLabel: labels.UpgradeStatusValue,
+		labels.ExpiresOnLabel:     labels.ExpiresOnValue,
+		labels.ParkedByLabel:      labels.ParkedByValue,
+		labels.ParkingReasonLabel: labels.ParkingReasonValue,
+	}
+	for k, v := range labels.ExtraLabels {
+		podLabels[k] = v
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": podLabels}})
 	if err != nil {
-		logger.WithError(err).Error("Failed to update pod with labels")
-		return errors.Wrapf(err, "failed to update pod %s/%s with labels", pod.Namespace, pod.Name)
+		return errors.Wrapf(err, "failed to build label patch for pod %s/%s", pod.Namespace, pod.Name)
 	}
 
-	logger.Debug("Pod labeled successfully")
-	return nil
+	var lastErr error
+	for attempt := 1; attempt <= podLabelMaxAttempts; attempt++ {
+		_, lastErr = k8sClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		if lastErr == nil {
+			logger.Debug("Pod labeled successfully")
+			return nil
+		}
+
+		if apierrors.IsNotFound(lastErr) {
+			logger.Debug("Pod no longer exists, nothing to label")
+			metrics.ShredderPodLabelFailuresTotal.WithLabelValues(podLabelFailureNotFound).Inc()
+			return nil
+		}
+
+		if !isTransientLabelError(lastErr) {
+			logger.WithError(lastErr).Warn("Pod can not be labeled (permanent failure, not retrying)")
+			metrics.ShredderPodLabelFailuresTotal.WithLabelValues(podLabelFailurePermanent).Inc()
+			return errors.Wrapf(lastErr, "failed to label pod %s/%s (permanent failure)", pod.Namespace, pod.Name)
+		}
+
+		if attempt == podLabelMaxAttempts {
+			break
+		}
+
+		// exponential backoff with up to 50% jitter
+		delay := podLabelRetryBaseDelay << (attempt - 1)
+		delay += time.Duration(rand.Int64N(int64(delay)/2 + 1)) // #nosec G404 -- backoff jitter, not security sensitive
+		logger.WithError(lastErr).Warnf("Transient failure labeling pod (attempt %d/%d), retrying in %s", attempt, podLabelMaxAttempts, delay)
+		metrics.ShredderPodLabelRetriesTotal.Inc()
+		if err := sleepWithContext(ctx, delay); err != nil {
+			return errors.Wrapf(err, "aborted labeling pod %s/%s", pod.Namespace, pod.Name)
+		}
+	}
+
+	metrics.ShredderPodLabelFailuresTotal.WithLabelValues(podLabelFailureRetriesExhausted).Inc()
+	return errors.Wrapf(lastErr, "failed to label pod %s/%s after %d attempts", pod.Namespace, pod.Name, podLabelMaxAttempts)
+}
+
+// CheckParkedNodeIntegrity verifies that a parked node is still cordoned and still carries the configured
+// parking taint. It returns an empty string when the parking state is intact, otherwise the reason it is not
+// ("not_cordoned" or "taint_missing"). A node that is no longer cordoned/tainted is schedulable again, so
+// pods can land on it (and be evicted over and over) while it is still labeled as parked.
+func CheckParkedNodeIntegrity(node v1.Node, cfg config.Config, logger *log.Entry) string {
+	if !node.Spec.Unschedulable {
+		return IntegrityNotCordoned
+	}
+
+	if cfg.ParkedNodeTaint == "" {
+		return ""
+	}
+	key, value, effect, err := parseTaintString(cfg.ParkedNodeTaint)
+	if err != nil {
+		logger.WithError(err).Warn("Failed to parse parking taint, skipping taint integrity check")
+		return ""
+	}
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == key && taint.Value == value && taint.Effect == effect {
+			return ""
+		}
+	}
+	return IntegrityTaintMissing
 }
 
 // ParkNodes labels, cordons, taints nodes and labels their pods with parking labels
@@ -456,7 +554,9 @@ func ParkNodes(ctx context.Context, k8sClient kubernetes.Interface, nodes []Node
 
 			err := labelPod(ctx, k8sClient, pod, parkingLabels, dryRun, podLogger)
 			if err != nil {
-				podLogger.WithError(err).Error("Failed to label pod")
+				// The node stays parked even if some pods can't be labeled; such pods are simply
+				// not marked as parked (see EvictionSafetyCheck for what happens at TTL expiry).
+				podLogger.WithError(err).Warn("Failed to label pod, node remains parked")
 				continue
 			}
 

@@ -12,6 +12,7 @@ k8s-shredder exposes metrics in Prometheus format to help operators monitor the 
 - **Pod Processing Metrics**: Pod eviction and processing statistics
 - **Karpenter Integration Metrics**: Karpenter drift detection metrics
 - **Node Label Detection Metrics**: Node label-based detection metrics
+- **Parking Resilience Metrics**: Pod labeling retries/failures and node parking integrity checks
 - **Shared Metrics**: Aggregated metrics across all detection methods
 
 ## Core Operation Metrics
@@ -130,6 +131,35 @@ k8s-shredder exposes metrics in Prometheus format to help operators monitor the 
 - **Description**: Total number of nodes matching the label criteria
 - **Use Case**: Monitor the current number of nodes that match the configured label selectors
 
+## Parking Resilience Metrics
+
+These metrics describe how k8s-shredder copes with failures while parking. See [Pod labeling failures](../README.md#pod-labeling-failures-and-retries) and [Parked node integrity check](../README.md#parked-node-integrity-check).
+
+### `shredder_pod_label_retries_total`
+- **Type**: Counter
+- **Description**: Total number of retries performed after a transient failure (conflict, timeout, throttling, 5xx, network error) while labeling a pod for parking. A pod is attempted at most 5 times
+- **Use Case**: Detect an unhealthy or overloaded API server during parking
+
+### `shredder_pod_label_failures_total`
+- **Type**: Counter Vector
+- **Labels**: `reason`
+- **Description**: Total number of pods that could not be labeled for parking. `reason` is one of:
+  - `permanent`: the API server refused the change (admission webhook/policy denial, RBAC, immutable or invalid pod). Not retried
+  - `retries_exhausted`: transient errors persisted for all 5 attempts
+  - `not_found`: the pod was deleted before it could be labeled (benign)
+- **Use Case**: A persistent `permanent` rate usually means an admission policy or webhook needs to allow the parking labels. The node stays parked regardless
+
+### `shredder_nodes_unparked_total`
+- **Type**: Counter Vector
+- **Labels**: `reason`
+- **Description**: Total number of parked nodes unparked by the eviction loop because they were no longer cordoned (`not_cordoned`) or no longer carried the configured `ParkedNodeTaint` (`taint_missing`)
+- **Use Case**: Detect nodes that are being uncordoned/untainted by someone or something else while parked
+
+### `shredder_nodes_unpark_failed_total`
+- **Type**: Counter
+- **Description**: Total number of failed attempts to unpark a node whose parking state was no longer intact (retried on the next eviction loop)
+- **Use Case**: Detect nodes stuck in an inconsistent parked state
+
 ## Shared Metrics
 
 These metrics aggregate data across all detection methods (Karpenter and node label detection) to provide a unified view of node parking activity.
@@ -183,6 +213,17 @@ rate(shredder_nodes_parking_failed_total[5m]) > 0
 ### High API Latency
 ```promql
 histogram_quantile(0.95, rate(shredder_apiserver_requests_duration_seconds_bucket[5m])) > 5
+```
+
+### Pods Failing To Be Labeled For Parking
+```promql
+# Pods refused by the API server (e.g. admission policy); nodes stay parked but these pods are not marked as parked
+increase(shredder_pod_label_failures_total{reason="permanent"}[1h]) > 0
+```
+
+### Parked Nodes Being Uncordoned/Untainted
+```promql
+increase(shredder_nodes_unparked_total[1h]) > 0
 ```
 
 ### Parked Pods Alert
